@@ -516,6 +516,18 @@ fn pecas_sem_real(e: &mut Entry, ativo: bool) -> Result<()> {
     }
     e.blur.SetIsVisible(false) // o fosco da janela inteira some
 }
+/// Keeps `root`, `blur`, and `tint` explicitly sized with `geo` in the same Composition commit instead of relying on
+/// `DesktopWindowTarget` propagating `RelativeSizeAdjustment` asynchronously after `SetWindowPos`.
+fn sync_size(e: &Entry, w: f32, hgt: f32) -> Result<()> {
+    let sz = v2(w.max(0.0), hgt.max(0.0));
+    e.root.SetRelativeSizeAdjustment(v2(0.0, 0.0))?;
+    e.root.SetSize(sz)?;
+    e.blur.SetRelativeSizeAdjustment(v2(0.0, 0.0))?;
+    e.blur.SetSize(sz)?;
+    e.tint.SetRelativeSizeAdjustment(v2(0.0, 0.0))?;
+    e.tint.SetSize(sz)?;
+    e.geo.SetSize(sz)
+}
 fn apply(e: &mut Entry) -> Result<()> {
     if !e.has_set {
         return Ok(());
@@ -524,7 +536,7 @@ fn apply(e: &mut Entry) -> Result<()> {
     let comp = st().comp.clone().ok_or(Error::from(E_FAIL))?;
     let (w, hgt, radius) = (e.w, e.h, e.radius);
     let dark = ui::dark();
-    e.geo.SetSize(v2(w, hgt))?;
+    sync_size(e, w, hgt)?;
     e.geo.SetCornerRadius(v2(radius, radius))?;
     let mut t = adjust_tint(e.tint_in);
     // vidro pela GPU no claro (Nítido): o material do shader já é o do Dock da Apple; a tinta cinza por cima virava um
@@ -898,6 +910,29 @@ pub fn detach(h: HWND) {
 fn entry(h: HWND) -> Option<&'static mut Entry> {
     st().entries.get_mut(&(h.0 as isize))
 }
+/// shared CompositionGraphicsDevice backed by `ui::gpu()` (recreated automatically after a GPU reset)
+pub fn graphics_device() -> Option<(CompositionGraphicsDevice, u32)> {
+    let comp = compositor()?;
+    let ger = ui::gpu_geracao();
+    if st().content_ger != ger {
+        st().content_gfx = None;
+        st().content_ger = ger;
+    }
+    if st().content_gfx.is_none() {
+        let dev = unsafe { ui::gpu()?.GetDevice().ok()? };
+        let ci: ICompositorInterop = comp.cast().ok()?;
+        st().content_gfx = unsafe { ci.CreateGraphicsDevice(&dev).ok() };
+    }
+    Some((st().content_gfx.clone()?, ger))
+}
+/// drops the shared CompositionGraphicsDevice if `code` indicates a lost/reset GPU device
+pub fn handle_device_lost(code: u32) -> bool {
+    if !rg::dispositivo_caido(code) {
+        return false;
+    }
+    st().content_gfx = None;
+    true
+}
 /// conteúdo desenhado DENTRO do vidro (mesma árvore da Composição): vidro e desenho no mesmo quadro
 pub fn content_begin(h: HWND, wpx: i32, hpx: i32, scale: f32) -> Option<ID2D1DeviceContext> {
     let e = entry(h)?;
@@ -908,11 +943,7 @@ pub fn content_begin(h: HWND, wpx: i32, hpx: i32, scale: f32) -> Option<ID2D1Dev
     // Dispositivo da interface recriado (driver reiniciado depois de um jogo, troca de placa: ui::gpu_recria): o
     // content_gfx e as superfícies feitas nele eram do dispositivo morto e todo BeginDraw falhava com 887A0005 até
     // reiniciar o Shell (os widgets ficavam com o último desenho, manchado). Refaz no dispositivo novo
-    let ger = ui::gpu_geracao();
-    if st().content_ger != ger {
-        st().content_gfx = None;
-        st().content_ger = ger;
-    }
+    let (gfx, ger) = graphics_device()?;
     if e.content_ger != ger {
         e.content_surf = None;
         e.content_w = 0;
@@ -920,18 +951,11 @@ pub fn content_begin(h: HWND, wpx: i32, hpx: i32, scale: f32) -> Option<ID2D1Dev
         e.content_ger = ger;
     }
     let r = (|| -> Result<ID2D1DeviceContext> {
-        if st().content_gfx.is_none() {
-            // do mesmo dispositivo D2D da interface: os ícones já carregados valem aqui
-            let dev = unsafe { ui::gpu().ok_or(Error::from(E_FAIL))?.GetDevice()? };
-            let ci: ICompositorInterop = comp.cast()?;
-            st().content_gfx = Some(unsafe { ci.CreateGraphicsDevice(&dev)? });
-        }
         if e.content.is_none() {
             let c = comp.CreateSpriteVisual()?;
             e.root.Children()?.InsertAtTop(&c)?;
             e.content = Some(c);
         }
-        let gfx = st().content_gfx.clone().unwrap();
         use comum::windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
         use comum::windows::Foundation::Size;
         if e.content_surf.is_none() {
@@ -1049,6 +1073,12 @@ pub fn fade_out_anim(h: HWND, ms_: i32) {
         let _ = e.root.SetOpacity(0.0);
     }
 }
+/// offsets the backdrop root visual inside its host window (px) so callers can keep a fixed-size host HWND
+pub fn set_offset(h: HWND, x: f32, y: f32) {
+    if let Some(e) = entry(h) {
+        let _ = e.root.SetOffset(Vector3 { X: x, Y: y, Z: 0.0 });
+    }
+}
 /// px
 pub fn set(h: HWND, w: f32, hgt: f32, radius: f32, tint: Cor) {
     // System 1: nenhum vidro — o painel vira uma caixa branca opaca de canto reto
@@ -1075,7 +1105,7 @@ pub fn set(h: HWND, w: f32, hgt: f32, radius: f32, tint: Cor) {
     e.tint_in = tint;
     e.has_set = true;
     if size_only && !liquid() {
-        let _ = e.geo.SetSize(v2(w, hgt)); // caminho rápido (Dock ampliando, Spotlight animando)
+        let _ = sync_size(e, w, hgt); // caminho rápido (Dock ampliando, Spotlight animando)
         return;
     }
     let _ = apply(e);
@@ -1192,7 +1222,7 @@ pub fn set_pieces(h: HWND, w: f32, hgt: f32, pieces: &[Piece], tint: Cor, min_fr
         e.w = w;
         e.h = hgt;
         e.pieces = pieces.to_vec();
-        let _ = e.geo.SetSize(v2(w, hgt));
+        let _ = sync_size(e, w, hgt);
         rg::use_(e, true);
         return;
     }

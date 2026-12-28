@@ -2315,6 +2315,27 @@ fn paint_back() {
         let rad = dock_radius();
         if st.glass {
             let m = dock_liq_margem(k);
+            // Without Real Glass (which reads GetWindowRect(st.back)), keep st.back sized to the full monitor strip
+            // like st.icons and st.thumb_wnd and move/size the glass pill in the Composition tree instead of calling
+            // SetWindowPos to resize the HostBackdropBrush HWND on every animation frame.
+            if !backdrop::real() && m == 0 {
+                st.liq_margem = 0;
+                st.liq_mov = false;
+                let s = strip();
+                let mut agora = RECT::default();
+                let _ = GetWindowRect(st.back, &mut agora);
+                if !was_visible || agora != s {
+                    if !was_visible {
+                        log!("dock: vidro mostrado em {}x{} (faixa {}x{})", w, h, s.right - s.left, s.bottom - s.top);
+                    }
+                    let _ = SetWindowPos(st.back, after, s.left, s.top, s.right - s.left, s.bottom - s.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                } else {
+                    let _ = SetWindowPos(st.back, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+                backdrop::set_offset(st.back, (x - s.left) as f32, (y - s.top) as f32);
+                backdrop::set(st.back, w as f32, h as f32, rad * k, glass_tint());
+                return;
+            }
             let alvo = RECT { left: x - m, top: y - m, right: x + w + m, bottom: y + h + m };
             let mut agora = RECT::default();
             let _ = GetWindowRect(st.back, &mut agora);
@@ -2324,6 +2345,7 @@ fn paint_back() {
                 VIDRO_TROCAS.fetch_add(1, Ordering::Relaxed);
             }
             let _ = SetWindowPos(st.back, after, x - m, y - m, w + 2 * m, h + 2 * m, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            backdrop::set_offset(st.back, 0.0, 0.0);
             if dock_liq(w, h, rad, k) {
                 return;
             }
