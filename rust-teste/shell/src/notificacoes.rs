@@ -28,7 +28,8 @@ use comum::windows::Win32::System::Com::*;
 use comum::windows::Win32::System::Registry::{HKEY_CURRENT_USER, RegGetValueW, RRF_RT_REG_DWORD};
 use comum::windows::Win32::System::SystemInformation::*;
 use comum::windows::Win32::System::Threading::*;
-use comum::windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+use comum::windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
+use comum::windows::Win32::System::WinRT::Composition::{ICompositionDrawingSurfaceInterop, ICompositorDesktopInterop};
 use comum::windows::Win32::System::WinRT::CreateStreamOverRandomAccessStream;
 use comum::windows::Win32::UI::Accessibility::*;
 use comum::windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -572,6 +573,11 @@ struct GlassHost {
     root: Option<ContainerVisual>,
     pool: Vec<Glass>,
     used: usize,
+    content: Option<SpriteVisual>,
+    content_surf: Option<CompositionDrawingSurface>,
+    content_w: i32,
+    content_h: i32,
+    content_ger: u32,
 }
 struct N {
     wnd: HWND,
@@ -780,7 +786,7 @@ fn glass_init(h: HWND, banner: bool) -> bool {
         let root = comp.CreateContainerVisual()?;
         root.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         target.SetRoot(&root)?;
-        Ok(GlassHost { target: Some(target), root: Some(root), pool: Vec::new(), used: 0 })
+        Ok(GlassHost { target: Some(target), root: Some(root), ..Default::default() })
     })();
     match r {
         Ok(g) => {
@@ -792,6 +798,84 @@ fn glass_init(h: HWND, banner: bool) -> bool {
             true
         }
         Err(_) => false,
+    }
+}
+fn glass_set_size(h: &mut GlassHost, w: i32, hgt: i32) {
+    if let Some(root) = &h.root {
+        let _ = root.SetRelativeSizeAdjustment(Vector2 { X: 0.0, Y: 0.0 });
+        let _ = root.SetSize(Vector2 { X: w.max(0) as f32, Y: hgt.max(0) as f32 });
+    }
+}
+/// draws foreground content inside the same Windows.UI.Composition tree as the glass cards so glass and card content
+/// commit in the same DWM frame without lag or half-transparent flashes
+fn glass_content_begin(h: &mut GlassHost, wpx: i32, hpx: i32, scale: f32) -> Option<ID2D1DeviceContext> {
+    if wpx < 1 || hpx < 1 {
+        return None;
+    }
+    let root = h.root.clone()?;
+    let comp = backdrop::compositor()?;
+    let (gfx, ger) = backdrop::graphics_device()?;
+    if h.content_ger != ger {
+        h.content_surf = None;
+        h.content_w = 0;
+        h.content_h = 0;
+        h.content_ger = ger;
+    }
+    let r = (|| -> Result<ID2D1DeviceContext> {
+        if h.content.is_none() {
+            let c = comp.CreateSpriteVisual()?;
+            root.Children()?.InsertAtTop(&c)?;
+            h.content = Some(c);
+        }
+        if h.content_surf.is_none() {
+            let surf = gfx.CreateDrawingSurface(Size { Width: wpx as f32, Height: hpx as f32 }, DirectXPixelFormat::B8G8R8A8UIntNormalized, DirectXAlphaMode::Premultiplied)?;
+            let b = comp.CreateSurfaceBrushWithSurface(&surf)?;
+            b.SetStretch(CompositionStretch::None)?;
+            b.SetHorizontalAlignmentRatio(0.0)?;
+            b.SetVerticalAlignmentRatio(0.0)?;
+            h.content.as_ref().unwrap().SetBrush(&b)?;
+            h.content_surf = Some(surf);
+            h.content_w = wpx;
+            h.content_h = hpx;
+        } else if wpx > h.content_w || hpx > h.content_h {
+            h.content_w = h.content_w.max(wpx);
+            h.content_h = h.content_h.max(hpx);
+            let si: ICompositionDrawingSurfaceInterop = h.content_surf.as_ref().unwrap().cast()?;
+            unsafe { si.Resize(SIZE { cx: h.content_w, cy: h.content_h })? };
+        }
+        let c = h.content.as_ref().unwrap();
+        c.SetSize(Vector2 { X: h.content_w as f32, Y: h.content_h as f32 })?;
+        c.SetIsVisible(true)?;
+        let si: ICompositionDrawingSurfaceInterop = h.content_surf.as_ref().unwrap().cast()?;
+        let mut off = POINT::default();
+        let dc: ID2D1DeviceContext = unsafe { si.BeginDraw(None, &mut off)? };
+        unsafe {
+            dc.SetDpi(96.0 * scale, 96.0 * scale);
+            dc.SetTransform(&mat::trans(off.x as f32 / scale, off.y as f32 / scale));
+            dc.Clear(Some(&col(0.0, 0.0, 0.0, 0.0)));
+            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        }
+        Ok(dc)
+    })();
+    match r {
+        Ok(dc) => Some(dc),
+        Err(x) => {
+            if backdrop::handle_device_lost(x.code().0 as u32) {
+                h.content_surf = None;
+                h.content_w = 0;
+                h.content_h = 0;
+            }
+            None
+        }
+    }
+}
+fn glass_content_end(h: &GlassHost) {
+    if let Some(s) = &h.content_surf {
+        if let Ok(si) = s.cast::<ICompositionDrawingSurfaceInterop>() {
+            unsafe {
+                let _ = si.EndDraw();
+            }
+        }
     }
 }
 fn host() -> &'static mut GlassHost {
@@ -808,7 +892,7 @@ fn ucol(t: Cor) -> Color {
 /// um retângulo de vidro (DIP, com a transformação da superfície); cut_top: só abaixo dessa linha (camadas da pilha)
 unsafe fn glass_rect(dc: &ID2D1DeviceContext, r: RectF, radius: f32, tint: Cor, alpha: f32, cut_top: f32) {
     let st = n();
-    let k = sc();
+    let k = if st.banner_host && st.foto.is_none() { ui::scale(st.bwnd) } else { sc() };
     // "Animações líquidas": o vidro do cartão apertado incha e estica para o dedo junto com a luz do cartão (o mesmo
     // toque do draw_card: a mesma chave pelo retângulo)
     let r = if comum::liquido::em_tudo() && st.foto.is_none() {
@@ -877,7 +961,11 @@ unsafe fn glass_rect(dc: &ID2D1DeviceContext, r: RectF, radius: f32, tint: Cor, 
             let geo = comp.CreateRoundedRectangleGeometry()?;
             body.SetClip(&comp.CreateGeometricClipWithGeometry(&geo)?)?;
             outer.Children()?.InsertAtTop(&body)?;
-            root.Children()?.InsertAtTop(&outer)?;
+            if let Some(content) = &h.content {
+                root.Children()?.InsertBelow(&outer, content)?;
+            } else {
+                root.Children()?.InsertAtTop(&outer)?;
+            }
             h.pool.push(Glass { outer, body, geo, tint: tint_b, cut, blur });
         }
         let g = &h.pool[h.used];
@@ -2255,6 +2343,7 @@ fn place() {
         let x = mi.rcMonitor.right - w_;
         let _ = SetWindowPos(st.wnd, HWND_TOPMOST, x, tp, w_, h, SWP_NOACTIVATE);
         let _ = SetWindowPos(st.back, st.wnd, x, tp, w_, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        glass_set_size(&mut st.host_panel, w_, h);
         veil_opacity((1.0 - st.slide).clamp(0.0, 1.0));
         veil_show(mon, &mi, tp, w_, k, st.back);
     }
@@ -3007,7 +3096,7 @@ fn banner_h() -> f32 {
 fn ban_any_in() -> bool {
     n().bans.iter().any(|b| b.out_at < 0.0)
 }
-fn banner_place() {
+fn banner_place(show: bool) {
     let st = n();
     unsafe {
         let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
@@ -3019,7 +3108,9 @@ fn banner_place() {
         let x = mi.rcMonitor.right - w_;
         st.bh_px = h;
         let _ = SetWindowPos(st.bwnd, HWND_TOPMOST, x, tp, w_, h, SWP_NOACTIVATE);
-        let _ = SetWindowPos(st.bback, st.bwnd, x, tp, w_, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let flags = if show { SWP_NOACTIVATE | SWP_SHOWWINDOW } else { SWP_NOACTIVATE };
+        let _ = SetWindowPos(st.bback, st.bwnd, x, tp, w_, h, flags);
+        glass_set_size(&mut st.host_banner, w_, h);
     }
 }
 fn banner_paint() {
@@ -3032,7 +3123,25 @@ fn banner_paint() {
     if let Some((x, y, _)) = st.foto {
         st.bs.foto_pos = (x, y);
     }
-    let Some(dc) = ui::gpu_begin(&mut st.bs, wpx, hpx, k) else { return };
+    let mut dc = if st.foto.is_none() && st.has_banner_glass && !liquid::leopard() {
+        glass_set_size(&mut st.host_banner, wpx, hpx);
+        glass_content_begin(&mut st.host_banner, wpx, hpx, k)
+    } else {
+        None
+    };
+    let in_glass = dc.is_some();
+    if in_glass {
+        // foreground is composited inside st.bback's visual tree; keep st.bwnd clear for mouse/keyboard input
+        if st.bs.swap.is_some() {
+            ui::gpu_limpa(&mut st.bs);
+        }
+    } else {
+        if let Some(c) = &st.host_banner.content {
+            let _ = c.SetIsVisible(false);
+        }
+        dc = ui::gpu_begin(&mut st.bs, wpx, hpx, k);
+    }
+    let Some(dc) = dc else { return };
     let p = colors();
     let dark = ui::dark();
     st.banner_host = true;
@@ -3071,7 +3180,11 @@ fn banner_paint() {
         }
     }
     st.hover = saved;
-    ui::gpu_end(&mut st.bs);
+    if in_glass {
+        glass_content_end(&st.host_banner);
+    } else {
+        ui::gpu_end(&mut st.bs);
+    }
     glass_end();
     st.banner_host = false;
 }
@@ -3094,6 +3207,9 @@ fn banner_hide() {
     ui::frame_clock(st.bwnd, WM_NC_BFRAME, false);
     for g in &st.host_banner.pool {
         let _ = g.outer.SetIsVisible(false);
+    }
+    if let Some(c) = &st.host_banner.content {
+        let _ = c.SetIsVisible(false);
     }
 }
 fn banner_out(i: usize) {
@@ -3320,10 +3436,12 @@ fn banner_show_note(nt: Note) {
     if st.foto.is_some() {
         return;
     }
-    banner_place();
+    let was_vis = unsafe { IsWindowVisible(st.bback).as_bool() };
+    banner_place(was_vis);
     banner_paint();
     unsafe {
-        let _ = ShowWindow(st.bwnd, SW_SHOWNOACTIVATE);
+        let _ = SetWindowPos(st.bwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let _ = SetWindowPos(st.bback, st.bwnd, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         SetTimer(st.bwnd, T_BANNER, 250, None);
     }
     menubar::sound_changed(false);
@@ -3372,7 +3490,7 @@ fn banner_frame() {
     }
     let k = ui::scale(st.bwnd);
     if (banner_h() * k).round() as i32 != st.bh_px {
-        banner_place();
+        banner_place(true);
     }
     if !moving {
         st.blast = 0.0;
@@ -3639,10 +3757,16 @@ unsafe extern "system" fn on_toast(_: HWINEVENTHOOK, _: u32, h: HWND, obj: i32, 
     wake();
 }
 unsafe extern "system" fn back_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if m == WM_MOUSEACTIVATE {
-        return LRESULT(MA_NOACTIVATE as isize);
+    match m {
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            BeginPaint(h, &mut ps);
+            let _ = EndPaint(h, &ps);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(h, m, w, l),
     }
-    DefWindowProcW(h, m, w, l)
 }
 fn formats() {
     let body = fmt(13.0, DWRITE_FONT_WEIGHT_NORMAL, None, true);
