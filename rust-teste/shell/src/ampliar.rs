@@ -81,6 +81,8 @@ struct Anim {
     sig_first: Vec<u8>,
     sig_last: Vec<u8>,
     changed: bool,
+    /// flags 8: new layout already detected by `check_ready` (skip further polling until zoom ends)
+    layout_ready: bool,
     /// as fotos já estão sumindo
     cut: bool,
     /// flags 4: a foto de antes (para estender as bordas quando a janela cresce)
@@ -135,9 +137,9 @@ fn fade(an: &mut Anim) {
         let x = k as f32 / (F - 1) as f32;
         1.0 - x * x * (3.0 - 2.0 * x)
     }).collect();
-    // barra própria: a foto esticada se mistura com o layout novo em vez de trocar de uma vez
+    // barra própria: a foto de antes faz um cross-fade curto direto para a janela viva já pronta por baixo
     let dur = if an.flags & 8 != 0 {
-        0.15
+        0.08
     } else if an.flags & 4 != 0 {
         0.05
     } else {
@@ -150,7 +152,7 @@ fn fade(an: &mut Anim) {
             }
         }
     }
-    an.end = tick() + 170;
+    an.end = tick() + (dur * 1000.0) as u32 + 25;
 }
 fn free(l: &mut Layer) {
     if let (Some(root), Some(v)) = (&s().root, &l.v) {
@@ -239,14 +241,18 @@ fn cinza(bgra: &[u8]) -> u8 {
 fn signature(h: HWND, vis: RECT) -> Option<Vec<u8>> {
     let wr = win_rect(h);
     let src = RECT { left: vis.left - wr.left, top: vis.top - wr.top, right: vis.right - wr.left, bottom: vis.bottom - wr.top };
-    let (px, w, hh) = fotojanela::window(h, src, 0.0)?;
+    // Ask DWM to scale the thumbnail directly to the GX x GY signature grid instead of capturing
+    // a full-resolution (up to 5K / 43 MB) bitmap on every readiness poll.
+    let (px, w, hh) = fotojanela::window_escalado(h, src, GX as u32, GY as u32, 0.0)?;
     if w == 0 || hh == 0 {
         return None;
     }
     let mut sig = vec![0u8; GX * GY];
     for y in 0..GY {
         for x in 0..GX {
-            let i = (((y as f32 + 0.5) * hh as f32 / GY as f32) as usize * w as usize + ((x as f32 + 0.5) * w as f32 / GX as f32) as usize) * 4;
+            let sx = if w as usize == GX { x } else { ((x as f32 + 0.5) * w as f32 / GX as f32) as usize };
+            let sy = if hh as usize == GY { y } else { ((y as f32 + 0.5) * hh as f32 / GY as f32) as usize };
+            let i = (sy * w as usize + sx) * 4;
             if i + 2 < px.len() {
                 sig[y * GX + x] = cinza(&px[i..]);
             }
@@ -269,21 +275,46 @@ fn sig_diff(a: &[u8], b: &[u8]) -> i32 {
 fn layout_velho(an: &Anim, sig: &[u8]) -> bool {
     let (w, hh) = ((an.to.right - an.to.left) as usize, (an.to.bottom - an.to.top) as usize);
     let (wa, ha) = (an.wa as usize, an.ha as usize);
-    if an.px.len() < wa * ha * 4 {
+    if an.px.len() < wa * ha * 4 || sig.len() < GX * GY {
         return false;
     }
     let (mut n, mut mudou) = (0usize, 0usize);
+    let (mut novo_n, mut novo_var) = (0usize, 0usize);
+    let gutter = sig[(GY - 1) * GX + (GX - 1)] as i32;
+    // Match DWM's 64x32 box-filtered signature by averaging 5 points across each cell in an.px
+    // instead of point-sampling a single pixel (which disagrees on crisp text/edges).
+    let dx = (w / (GX * 4)).max(1);
+    let dy = (hh / (GY * 4)).max(1);
+    let old_cell = |px: usize, py: usize| -> i32 {
+        let mut sum = 0i32;
+        let mut cnt = 0i32;
+        for (ox, oy) in [(0isize, 0isize), (-(dx as isize), -(dy as isize)), (dx as isize, -(dy as isize)), (-(dx as isize), dy as isize), (dx as isize, dy as isize)] {
+            let x = (px as isize + ox).clamp(0, wa as isize - 1) as usize;
+            let y = (py as isize + oy).clamp(0, ha as isize - 1) as usize;
+            sum += cinza(&an.px[(y * wa + x) * 4..]) as i32;
+            cnt += 1;
+        }
+        sum / cnt
+    };
     // as 4 linhas de cima são as abas e a barra do app, que se ajeitam antes da página
     for y in 4..GY {
         for x in 0..GX {
             let (px, py) = ((x * 2 + 1) * w / (GX * 2), (y * 2 + 1) * hh / (GY * 2));
             if px + 4 >= wa || py + 4 >= ha {
+                // When growing, the area outside the old window is a flat gutter until the new
+                // layout renders; non-uniform pixels here mean the new layout is already on screen.
+                if px >= wa + 4 || py >= ha + 4 {
+                    novo_n += 1;
+                    novo_var += ((sig[y * GX + x] as i32 - gutter).abs() > 10) as usize;
+                }
                 continue;
             }
-            let i = (py * wa + px) * 4;
             n += 1;
-            mudou += ((cinza(&an.px[i..]) as i32 - sig[y * GX + x] as i32).abs() > 10) as usize;
+            mudou += ((old_cell(px, py) - sig[y * GX + x] as i32).abs() > 10) as usize;
         }
+    }
+    if novo_n >= 16 && novo_var * 1000 / novo_n > 100 {
+        return false;
     }
     n > 0 && mudou * 1000 / n <= 250
 }
@@ -378,10 +409,10 @@ fn check_ready(an: &mut Anim, now: u32) -> bool {
     }
     if an.flags & 8 != 0 {
         // flags 8 confere já durante o movimento: o layout novo que chega no meio entra no mesmo recorte (troca_layout).
-        // Limite de 500 ms depois do fim do movimento (era 1,2 s): nos apps escuros (Claude, Discord) a comparação com a
-        // foto de antes quase nunca via o layout novo e a foto ficava os 1,2 s inteiros na tela (Discord, 16/12)
+        // Keep the post-movement timeout tight (180 ms) so dark/minimal pages where layout_velho
+        // cannot see a large luma delta do not freeze the overlay for ~750+ ms after the zoom ends.
         let fim = if an.min_hold != 0 && (an.min_hold.wrapping_sub(an.poll_start) as i32) > 0 { an.min_hold } else { an.poll_start };
-        if !movendo && now.wrapping_sub(fim) >= 500 {
+        if !movendo && now.wrapping_sub(fim) >= 180 {
             log!("ampliar: a página não mudou de layout em {el} ms, a foto sai assim mesmo");
             return true;
         }
@@ -434,17 +465,28 @@ const NOVO_S: f32 = 0.10;
 fn passo_leve(an: &mut Anim, now: u32) -> bool {
     let movendo = an.min_hold != 0 && (now.wrapping_sub(an.min_hold) as i32) < 0;
     if an.n.v.is_none() {
-        // alguns quadros para o Chromium apresentar alguma coisa depois de reaparecer
-        if now.wrapping_sub(an.poll_start) < 45 || !check_ready(an, now) {
-            return true;
+        if !an.layout_ready {
+            // Poll starting at 15 ms so fast Chromium relayouts are caught before sig_first is stale.
+            if now.wrapping_sub(an.poll_start) < 15 || !check_ready(an, now) {
+                return true;
+            }
+            an.layout_ready = true;
         }
-        if troca_layout(an, now) {
-            return true;
-        }
-        // sem a foto nova: espera o fim do movimento e mistura com a janela de verdade, como antes
         if movendo {
+            // When shrinking, wait until the clip is close to `an.to` so the smaller new-layout
+            // surface does not appear inside a still-large window frame.
+            let shrinking = ((an.to.right - an.to.left) as u32) < an.wa || ((an.to.bottom - an.to.top) as u32) < an.ha;
+            let elapsed_s = ((anim::now() - an.start) / 1000.0) as f32;
+            if shrinking && an.dur > 0.0 && elapsed_s < an.dur * 0.50 {
+                return true;
+            }
+            if troca_layout(an, now) {
+                return true;
+            }
             return true;
         }
+        // Clip animation already finished: fade directly into the live window underneath instead
+        // of taking another full-resolution capture + fade-in.
         free(&mut an.b);
         fade(an);
         return false;
@@ -452,16 +494,21 @@ fn passo_leve(an: &mut Anim, now: u32) -> bool {
     if movendo || now.wrapping_sub(an.novo_at) < (NOVO_S * 1000.0) as u32 + 20 {
         return true;
     }
+    if let (Some(va), Some(vn)) = (&an.a.v, &an.n.v) {
+        unsafe {
+            let _ = va.RemoveVisual(vn);
+        }
+    }
+    an.n = Layer::default();
     free(&mut an.a);
     free(&mut an.b);
-    free(&mut an.n);
     an.cut = true;
     an.end = tick();
     false
 }
 /// foto da janela de verdade (layout novo) no mesmo recorte e movimento da de antes, entrando por cima
 fn troca_layout(an: &mut Anim, now: u32) -> bool {
-    if an.dur <= 0.0 {
+    if an.dur <= 0.0 || an.a.v.is_none() {
         return false; // a de antes está esticada: não há recorte para seguir
     }
     let mut l = Layer::default();
@@ -471,15 +518,17 @@ fn troca_layout(an: &mut Anim, now: u32) -> bool {
         return false;
     }
     an.n = l;
-    let dur = an.dur;
-    let t0 = ((anim::now() - an.start) / 1000.0) as f32;
-    if !animate_clip(2, an, dur, t0) {
-        free(&mut an.n);
-        return false;
-    }
+    // Attach `an.n.v` as a child of `an.a.v` so both layers share the exact same hardware
+    // DirectComposition offset and rounded clip animation with zero timing/subpixel desync.
     unsafe {
-        if let (Some(root), Some(vn)) = (&s().root, &an.n.v) {
-            let _ = root.AddVisual(vn, true, an.a.v.as_ref());
+        if let (Some(va), Some(vn)) = (&an.a.v, &an.n.v) {
+            let _ = vn.SetOffsetX2(0.0);
+            let _ = vn.SetOffsetY2(0.0);
+            if let Some(sc) = &an.n.sc {
+                let _ = sc.SetScaleX2(1.0);
+                let _ = sc.SetScaleY2(1.0);
+            }
+            let _ = va.AddVisual(vn, true, None);
         }
         const F: usize = 12;
         let op: Vec<f32> = (0..F).map(|k| {
@@ -930,6 +979,11 @@ fn grow(an: &mut Anim) -> bool {
     }
     let ww = w.max((an.to.right - an.to.left) as u32);
     let hh2 = hh.max((an.to.bottom - an.to.top) as u32);
+    // When shrinking (e.g. unmaximizing), an.a.surf already covers the full source rectangle;
+    // skip allocating/copying a duplicate full-screen bitmap and surface.
+    if ww == w && hh2 == hh && an.a.surf.is_some() {
+        return true;
+    }
     let r = an.rad.ceil() as u32 + 1;
     let cx = if w > 2 * r { w - 1 - r } else { w - 1 };
     let cy = if hh > 2 * r { hh - 1 - r } else { hh - 1 };
@@ -955,22 +1009,17 @@ fn grow(an: &mut Anim) -> bool {
             fill = [(((best >> 10) & 31) * 255 / 31) as u8, (((best >> 5) & 31) * 255 / 31) as u8, ((best & 31) * 255 / 31) as u8, 255];
         }
     }
-    let mut big = vec![0u8; (ww * hh2 * 4) as usize];
-    for y in 0..hh2 {
-        let dst = &mut big[(y * ww * 4) as usize..((y + 1) * ww * 4) as usize];
-        let mut copy = 0;
-        if y <= cy {
-            copy = cx + 1;
-            dst[..(copy * 4) as usize].copy_from_slice(&an.px[(y * w * 4) as usize..((y * w + copy) * 4) as usize]);
-        }
-        for x in copy..ww {
-            dst[(x * 4) as usize..(x * 4 + 4) as usize].copy_from_slice(&fill);
-        }
-    }
+    // Fill the extended area on the GPU and blit only the original (w x hh) bitmap instead of
+    // allocating and copying an entire expanded (up to 5K / 43 MB) buffer on the CPU.
+    let fill_cor = col(fill[2] as f32 / 255.0, fill[1] as f32 / 255.0, fill[0] as f32 / 255.0, 1.0);
+    let copy_w = (cx + 1) as f32;
+    let copy_h = (cy + 1) as f32;
     let Some(sf) = ui::comp_surface(ww as i32, hh2 as i32, &|dc: &ID2D1DeviceContext| unsafe {
+        dc.Clear(Some(&fill_cor));
         let rt: ID2D1RenderTarget = dc.cast().unwrap();
-        if let Some(bm) = ui::bitmap(&rt, ww, hh2, &big) {
-            rt.DrawBitmap(&bm, Some(&rf(0.0, 0.0, ww as f32, hh2 as f32)), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+        if let Some(bm) = ui::bitmap(&rt, w, hh, &an.px) {
+            let dst = rf(0.0, 0.0, copy_w, copy_h);
+            rt.DrawBitmap(&bm, Some(&dst), 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, Some(&dst));
         }
     }) else {
         return false;
@@ -1353,7 +1402,9 @@ pub fn second_photo(h: HWND) {
         // (achatada ao restaurar) e no fim se misturava com o layout novo (vídeo 18/12). O resto vazio do #352 agora dura
         // pouco: o layout novo do Chrome/Electron entra no mesmo recorte assim que chega (passo_leve)
         an.dur = dur;
-        if !(grow(an) && animate_clip(0, an, dur, 0.0)) {
+        let grew = grow(an);
+        an.start = anim::now(); // record start after fundo_da_tela + grow so t0 matches the real commit
+        if !(grew && animate_clip(0, an, dur, 0.0)) {
             dur = move_s();
             an.dur = 0.0; // esticada: a foto do layout novo não tem recorte para seguir
             let (wa, ha) = (an.wa, an.ha);
@@ -1505,5 +1556,27 @@ mod ampliar_tests {
         assert!(!displaced(HWND::default(), a));
         assert!(!displaced(a, a));
         assert!(displaced(a, b));
+    }
+
+    #[test]
+    fn layout_velho_detects_new_content_in_expanded_area() {
+        let mut an = Anim {
+            wa: 100,
+            ha: 100,
+            to: RECT { left: 0, top: 0, right: 200, bottom: 100 },
+            px: vec![20u8; 100 * 100 * 4],
+            ..Default::default()
+        };
+        // Uniform dark gutter on the expanded right half: still old layout.
+        let mut sig = vec![20u8; GX * GY];
+        assert!(layout_velho(&an, &sig));
+        // Real non-uniform content painted into the expanded right half: new layout is ready.
+        for y in 6..26 {
+            for x in 38..56 {
+                sig[y * GX + x] = 180;
+            }
+        }
+        assert!(!layout_velho(&an, &sig));
+        an.px.clear();
     }
 }
