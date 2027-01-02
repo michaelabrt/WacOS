@@ -229,6 +229,9 @@ struct S {
     pause_until: u32,
     last_min_at: f64,
     last_min_hwnd: HWND,
+    /// tracks a minimize already started via HSHELL_GETMINRECT so a late EVENT_SYSTEM_MINIMIZESTART
+    /// arriving after `finish_comp()` does not replay the minimize animation a second time
+    pending_min_event: Option<(HWND, f64)>,
     c: Comp,
 }
 static SS: Global<Option<S>> = Global::new(None);
@@ -1955,6 +1958,8 @@ fn start(h: HWND, slot: RECT, restore: bool) {
     if !restore {
         st.last_min_at = anim::now();
         st.last_min_hwnd = h;
+    } else if st.pending_min_event.is_some_and(|(ph, _)| ph == h) {
+        st.pending_min_event = None;
     }
     let escala = shell::setting("minimizar_efeito", "genio") == "escala";
     // o efeito escala encolhe para qualquer lado sem girar nada
@@ -2081,6 +2086,11 @@ unsafe fn on_minimize_(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, _: i32, _: 
     if obj != OBJID_WINDOW.0 || ev != EVENT_SYSTEM_MINIMIZESTART || !wanted(h) {
         return;
     }
+    // each event consumes the mark, also when it is ignored below: left behind, it would swallow the next minimize
+    let pendente = s().pending_min_event.filter(|(ph, _)| *ph == h);
+    if pendente.is_some() {
+        s().pending_min_event = None;
+    }
     let oculta = apps::is_hidden(h);
     if revelar::owns(h) || (oculta && !apps::oculta_com_genio(h)) || paused() {
         return; // Ocultar: só a da frente vai pelo gênio; Win+D: sem o gênio
@@ -2088,6 +2098,13 @@ unsafe fn on_minimize_(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: i32, _: i32, _: 
     if minimize_ja_em_curso(phase(h)) {
         log!("gênio: aviso de minimizou {:.1} ms depois do começo", anim::now() - s().a.t0);
         return; // já começou pela pergunta do Windows
+    }
+    if let Some((_, at)) = pendente {
+        let dt = anim::now() - at;
+        if dt < 2500.0 {
+            log!("gênio: aviso tardio de minimizou {:.1} ms depois do começo (ignorado)", dt);
+            return;
+        }
     }
     if burst_minimize(h) {
         return;
@@ -2441,6 +2458,7 @@ pub fn on_min_rect(h: HWND, out: &mut RECT) -> bool {
     }
     let t0 = anim::now();
     start(h, slot, false);
+    s().pending_min_event = Some((h, anim::now()));
     log!("gênio: pergunta do Windows, preparo {:.1} ms, {} faixas", anim::now() - t0, s().a.n);
     *out = slot;
     true
