@@ -243,7 +243,8 @@ fn signature(h: HWND, vis: RECT, cheia: bool) -> Option<Vec<u8>> {
     let wr = win_rect(h);
     let src = RECT { left: vis.left - wr.left, top: vis.top - wr.top, right: vis.right - wr.left, bottom: vis.bottom - wr.top };
     let (gw, gh) = if cheia { (0, 0) } else { (GX as u32, GY as u32) };
-    let (px, w, hh) = fotojanela::window_escalado(h, src, gw, gh, 0.0)?;
+    // an almost black window (terminal, OLED theme) can come out all black at this size, and the capture rejects that
+    let (px, w, hh) = fotojanela::window_escalado(h, src, gw, gh, 0.0).or_else(|| if cheia { None } else { fotojanela::window(h, src, 0.0) })?;
     if w == 0 || hh == 0 {
         return None;
     }
